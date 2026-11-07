@@ -53,6 +53,7 @@
         .firmware-info.outdated { color: var(--ctp-yellow, goldenrod); }
         .firmware-info.unknown { color: var(--pico-muted-color); opacity: 0.6; }
         .firmware-info.current { color: var(--ctp-green, green); }
+        .flash-status-done { color: var(--ctp-green, green); font-weight: 600; }
         .flash-single-btn {
             margin-top: 0.5rem;
             padding: 0.25rem 0.6rem;
@@ -399,7 +400,7 @@
                 let statusText;
                 if (t.state === 'pending') statusText = 'Pending';
                 else if (t.state === 'running') statusText = `Running — ${pct}%`;
-                else if (t.state === 'done') statusText = 'Done ✓';
+                else if (t.state === 'done') statusText = '<span class="flash-status-done">Done ✓</span>';
                 else if (t.state === 'failed') statusText = `Failed: ${t.error || 'unknown'}`;
                 else statusText = t.state;
                 return `

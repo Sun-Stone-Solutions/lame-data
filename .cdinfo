@@ -1,0 +1,13 @@
+# ============================================================
+# This file is used by cd-info to display directory information
+# Learn more: https://github.com/wrathagom/cd-info
+# ============================================================
+# --- END CD-INFO HEADER ---
+
+# Run
+  - `make backend`    Cloud backend (:4000)
+  - `make dashboard`  Dashboard (:8080)
+
+# Links
+  - Site: https://lamedata.com
+  - Repo: https://github.com/wrathagom/lame-data

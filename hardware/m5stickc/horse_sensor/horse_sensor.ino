@@ -22,6 +22,10 @@ const char* currentPiIP = "10.42.0.1";  // Default
 const int BATCH_SIZE = 20;
 const int SEND_INTERVAL = 100;
 
+// Catppuccin Mocha green (#a6e3a1) in RGB565 — softer than the stock GREEN
+// macro, matches the Pi web UI palette.
+const uint16_t CTP_GREEN = 0xA714;
+
 WiFiUDP udp;
 unsigned long lastBatteryUpdate = 0;
 
@@ -205,8 +209,16 @@ void setupOTA() {
   ArduinoOTA.onEnd([]() {
     M5.Lcd.fillRect(10, 110, 120, 24, BLACK);
     M5.Lcd.setCursor(10, 110);
-    M5.Lcd.setTextColor(GREEN);
-    M5.Lcd.print("Rebooting");
+    M5.Lcd.setTextColor(CTP_GREEN);
+    M5.Lcd.print("Done");
+    // Checkmark to the right of "Done": two segments, drawn 3x with a 1px
+    // vertical offset to give the strokes some weight against the text.
+    int cx = 78;
+    int cy = 110;
+    for (int t = -1; t <= 1; t++) {
+      M5.Lcd.drawLine(cx,      cy + 9 + t,  cx + 6,  cy + 15 + t, CTP_GREEN);
+      M5.Lcd.drawLine(cx + 6,  cy + 15 + t, cx + 18, cy + 1 + t,  CTP_GREEN);
+    }
   });
 
   ArduinoOTA.onError([](ota_error_t error) {
