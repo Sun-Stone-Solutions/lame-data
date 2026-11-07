@@ -182,3 +182,32 @@ def test_recovered_rows_are_put_back_in_device_time_order(client, isolated_paths
         assert millis == sorted(millis) and len(millis) == 6
     assert lines[-1].startswith("# Packet Loss: ")
     assert sum(1 for l in lines if l.startswith("timestamp,")) == 1
+
+
+def test_reorder_failure_still_stops_cleanly(client, isolated_paths, monkeypatch):
+    monkeypatch.setattr(horse_recorder, "_send_resend", lambda dev, seqs: None)
+
+    def boom(path):
+        raise OSError("No space left on device")
+    monkeypatch.setattr(horse_recorder, "_reorder_recovered_rows", boom)
+    client.post("/api/start", json={"location": "arena"})
+    for seq in (0, 2, 1):
+        horse_recorder.handle_packet(_packet("AA0001", seq), "10.0.0.5")
+    resp = client.post("/api/stop")
+    assert resp.status_code == 200
+    assert horse_recorder.recording_state["is_recording"] is False
+    lines = _session_lines(isolated_paths["data_dir"])
+    assert sum(1 for l in lines if ",AA0001," in l) == 6
+
+
+def test_reorder_leaves_no_temp_file_on_failure(tmp_path, monkeypatch):
+    path = tmp_path / "s.csv"
+    path.write_text("timestamp,device_id,millis_time\nt,A,2\nt,A,1\n")
+    monkeypatch.setattr(horse_recorder.os, "replace",
+                        lambda a, b: (_ for _ in ()).throw(OSError("full")))
+    try:
+        horse_recorder._reorder_recovered_rows(str(path))
+    except OSError:
+        pass
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["s.csv"]
+    assert path.read_text().endswith("t,A,1\n")

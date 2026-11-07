@@ -734,7 +734,11 @@ def stop_recording():
         ]
         recorder.stop(footers)
         if any(d['recovered'] for d in packet_loss.values()):
-            _reorder_recovered_rows(recorder.filepath)
+            try:
+                _reorder_recovered_rows(recorder.filepath)
+            except Exception as e:
+                # The file is complete, just not in order; loaders sort by time.
+                print(f"Could not reorder recovered rows: {e}")
 
     recording_state['is_recording'] = False
     recording_state['recorder'] = None
@@ -768,9 +772,13 @@ def _reorder_recovered_rows(path):
     for i in data_idx:
         lines[i] = next(queues[lines[i].split(',', 3)[1]])
     tmp = path + '.tmp'
-    with open(tmp, 'w') as f:
-        f.writelines(lines)
-    os.replace(tmp, path)
+    try:
+        with open(tmp, 'w') as f:
+            f.writelines(lines)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
 
 
 def _drain_resends():
