@@ -6,6 +6,7 @@ import datetime
 import os
 import subprocess
 import threading
+import time
 import json
 import csv
 import math
@@ -49,7 +50,7 @@ class BufferedRecorder:
     def __init__(self, filepath, flush_interval_ms=500, buffer_size=1000):
         self.filepath = filepath
         self.flush_interval = flush_interval_ms / 1000.0  # Convert to seconds
-        self.buffer = deque(maxlen=buffer_size)
+        self.buffer = deque()
         self.lock = threading.Lock()
         self.file = None
         self.running = False
@@ -105,6 +106,102 @@ class BufferedRecorder:
             self.file = None
 
 
+class SeqTracker:
+    """Per-device sequence tracking for firmware that numbers its packets.
+
+    accept() says whether a packet should be written (new, or a resend of a
+    gap); due() lists the gaps to ask each stick for again. A stick keeps
+    about WINDOW packets, so anything older is counted lost straight away.
+    After freeze() (Stop pressed) one more packet per device is written, so
+    a packet lost just before Stop is still detected and requested.
+    """
+    RETRY_S = 0.3
+    MAX_TRIES = 8
+    WINDOW = 120
+    MAX_PER_REQUEST = 16
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._devs = {}
+        self._frozen = False
+
+    def accept(self, dev, boot, seq, now):
+        with self._lock:
+            d = self._devs.get(dev)
+            if d is None or d['boot'] != boot:
+                if self._frozen and d is None:
+                    return False
+                lost = (d['lost'] + len(d['missing'])) if d else 0
+                prev = d or {'packets': 0, 'recovered': 0}
+                d = {'boot': boot, 'highest': seq, 'missing': {}, 'stop': d['stop'] if d else None,
+                     'packets': prev['packets'], 'recovered': prev['recovered'], 'lost': lost}
+                self._devs[dev] = d
+                if d['stop'] is not None and seq > d['stop']:
+                    return False
+                d['packets'] += 1
+                return True
+            if seq > d['highest']:
+                for s in range(d['highest'] + 1, seq):
+                    if s < seq - self.WINDOW:
+                        d['lost'] += 1
+                    elif d['stop'] is None or s <= d['stop']:
+                        d['missing'][s] = [0, float('-inf')]
+                d['highest'] = seq
+            elif seq in d['missing']:
+                del d['missing'][seq]
+                d['recovered'] += 1
+            else:
+                return False
+            if d['stop'] is not None and seq > d['stop']:
+                return False
+            d['packets'] += 1
+            return True
+
+    def due(self, now):
+        out = {}
+        with self._lock:
+            for dev, d in self._devs.items():
+                req = []
+                for s in sorted(d['missing']):
+                    tries, last = d['missing'][s]
+                    if now - last < self.RETRY_S:
+                        continue
+                    if tries >= self.MAX_TRIES or s < d['highest'] - self.WINDOW:
+                        del d['missing'][s]
+                        d['lost'] += 1
+                    elif len(req) < self.MAX_PER_REQUEST:
+                        d['missing'][s] = [tries + 1, now]
+                        req.append(s)
+                if req:
+                    out[dev] = req
+        return out
+
+    def pending(self):
+        with self._lock:
+            return sum(len(d['missing']) for d in self._devs.values())
+
+    def has_devices(self):
+        with self._lock:
+            return bool(self._devs)
+
+    def freeze(self):
+        with self._lock:
+            self._frozen = True
+            for d in self._devs.values():
+                d['stop'] = d['highest'] + 1
+
+    def finish(self):
+        with self._lock:
+            for d in self._devs.values():
+                d['lost'] += len(d['missing'])
+                d['missing'] = {}
+
+    def summary(self):
+        with self._lock:
+            return {dev: {'packets': d['packets'], 'recovered': d['recovered'], 'lost': d['lost']}
+                    for dev, d in self._devs.items()}
+
+
 # Recording state
 recording_state = {
     'is_recording': False,
@@ -115,7 +212,12 @@ recording_state = {
     'samples_received': 0,
     'device_status': {},
     'sync_offsets': {},  # device_id -> {'device_millis': int, 'pi_time': str}
+    'tracker': None,  # SeqTracker for the current recording
+    'stopping': False,
 }
+
+STOP_DRAIN_MIN_S = 0.25
+STOP_DRAIN_MAX_S = 2.0
 
 # Module-level ref to the listener socket so send_sync_broadcast() can use it
 _listener_sock = None
@@ -143,6 +245,94 @@ def send_sync_broadcast():
             print(f"Broadcast failed (non-fatal): {e}")
 
 
+def handle_packet(decoded, sender_ip):
+    """Route one decoded UDP payload from a stick."""
+    if decoded == "SYNC":
+        return
+
+    if decoded.startswith("SYNC_ACK,"):
+        parts = decoded.split(',')
+        if len(parts) >= 3:
+            device_id = parts[1]
+            device_millis = int(parts[2])
+            _device_addrs[device_id] = sender_ip
+            recording_state['sync_offsets'][device_id] = {
+                'device_millis': device_millis,
+                'pi_time': datetime.datetime.now().isoformat()
+            }
+            print(f"SYNC_ACK from {device_id} ({sender_ip}): millis={device_millis}")
+    elif decoded.startswith("BAT,"):
+        parts = decoded.split(',')
+        device_id = parts[1]
+        voltage = float(parts[2])
+        percent = float(parts[3])
+        fifo_overflows = int(parts[4]) if len(parts) >= 5 else 0
+        # Field 6 (charging flag) is optional — older firmware omits it.
+        # Treat absence as "not charging" so mixed-version fleets work.
+        charging = bool(int(parts[5])) if len(parts) >= 6 else False
+        # Field 7 (firmware version) is optional. Pre-OTA sticks don't
+        # send one; we mark them 'unknown' so the UI can distinguish
+        # "out-of-date" from "never-reported" and suppress the update
+        # banner until at least one stick has reported a real version.
+        firmware_version = parts[6].strip() if len(parts) >= 7 else 'unknown'
+        _device_addrs[device_id] = sender_ip
+        recording_state['device_status'][device_id] = {
+            'voltage': voltage,
+            'percent': percent,
+            'fifo_overflows': fifo_overflows,
+            'charging': charging,
+            'firmware_version': firmware_version,
+            'last_seen': datetime.datetime.now().isoformat()
+        }
+    elif recording_state['is_recording'] and recording_state['recorder']:
+        recorder = recording_state['recorder']
+        timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")
+        if decoded.startswith("D,"):
+            head, _, body = decoded.partition('|')
+            _, device_id, boot, seq = head.split(',')
+            _device_addrs[device_id] = sender_ip
+            tracker = recording_state['tracker']
+            if tracker is None or not tracker.accept(device_id, boot, int(seq), time.monotonic()):
+                return
+            samples = body.split('|')
+        else:
+            samples = decoded.split('|')
+            # Track device IP once from first sample in batch
+            first = samples[0].split(',', 2) if samples else []
+            if len(first) >= 2:
+                _device_addrs[first[0]] = sender_ip
+
+        for sample in samples:
+            if sample.strip() and not sample.startswith('BAT'):
+                recorder.append(f"{timestamp},{sample}\n")
+                recording_state['samples_received'] += 1
+
+
+def _send_resend(device_id, seqs):
+    ip = _device_addrs.get(device_id)
+    if ip and _listener_sock:
+        try:
+            _listener_sock.sendto(("RESEND," + ",".join(map(str, seqs))).encode(), (ip, UDP_PORT))
+        except OSError as e:
+            print(f"Failed to send RESEND to {device_id}: {e}")
+
+
+def resend_tick():
+    tracker = recording_state.get('tracker')
+    if recording_state['is_recording'] and tracker is not None:
+        for device_id, seqs in tracker.due(time.monotonic()).items():
+            _send_resend(device_id, seqs)
+
+
+def resend_worker():
+    while True:
+        time.sleep(0.1)
+        try:
+            resend_tick()
+        except Exception as e:
+            print(f"Error in resend worker: {e}")
+
+
 def udp_listener():
     """Background thread to receive UDP data"""
     global _listener_sock
@@ -154,61 +344,7 @@ def udp_listener():
     while True:
         try:
             data, addr = _listener_sock.recvfrom(4096)
-            sender_ip = addr[0]
-            decoded = data.decode('utf-8').strip()
-
-            # Ignore our own broadcast loopback
-            if decoded == "SYNC":
-                continue
-
-            if decoded.startswith("SYNC_ACK,"):
-                parts = decoded.split(',')
-                if len(parts) >= 3:
-                    device_id = parts[1]
-                    device_millis = int(parts[2])
-                    _device_addrs[device_id] = sender_ip
-                    recording_state['sync_offsets'][device_id] = {
-                        'device_millis': device_millis,
-                        'pi_time': datetime.datetime.now().isoformat()
-                    }
-                    print(f"SYNC_ACK from {device_id} ({sender_ip}): millis={device_millis}")
-            elif decoded.startswith("BAT,"):
-                parts = decoded.split(',')
-                device_id = parts[1]
-                voltage = float(parts[2])
-                percent = float(parts[3])
-                fifo_overflows = int(parts[4]) if len(parts) >= 5 else 0
-                # Field 6 (charging flag) is optional — older firmware omits it.
-                # Treat absence as "not charging" so mixed-version fleets work.
-                charging = bool(int(parts[5])) if len(parts) >= 6 else False
-                # Field 7 (firmware version) is optional. Pre-OTA sticks don't
-                # send one; we mark them 'unknown' so the UI can distinguish
-                # "out-of-date" from "never-reported" and suppress the update
-                # banner until at least one stick has reported a real version.
-                firmware_version = parts[6].strip() if len(parts) >= 7 else 'unknown'
-                _device_addrs[device_id] = sender_ip
-                recording_state['device_status'][device_id] = {
-                    'voltage': voltage,
-                    'percent': percent,
-                    'fifo_overflows': fifo_overflows,
-                    'charging': charging,
-                    'firmware_version': firmware_version,
-                    'last_seen': datetime.datetime.now().isoformat()
-                }
-            elif recording_state['is_recording'] and recording_state['recorder']:
-                timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")
-                samples = decoded.split('|')
-
-                # Track device IP once from first sample in batch
-                first = samples[0].split(',', 2) if samples else []
-                if len(first) >= 2:
-                    _device_addrs[first[0]] = sender_ip
-
-                for sample in samples:
-                    if sample.strip() and not sample.startswith('BAT'):
-                        recording_state['recorder'].append(f"{timestamp},{sample}\n")
-                        recording_state['samples_received'] += 1
-
+            handle_packet(data.decode('utf-8').strip(), addr[0])
         except socket.timeout:
             continue
         except Exception as e:
@@ -216,6 +352,7 @@ def udp_listener():
 
 listener_thread = threading.Thread(target=udp_listener, daemon=True)
 listener_thread.start()
+threading.Thread(target=resend_worker, daemon=True).start()
 
 
 # Runtime-state schema versions. Bump the constant AND add a matching
@@ -562,6 +699,8 @@ def start_recording():
     recording_state['notes'] = notes
     recording_state['samples_received'] = 0
     recording_state['sync_offsets'] = {}
+    recording_state['tracker'] = SeqTracker()
+    recording_state['stopping'] = False
 
     # Send sync broadcast twice for reliability
     send_sync_broadcast()
@@ -575,30 +714,79 @@ def start_recording():
 
 @app.route('/api/stop', methods=['POST'])
 def stop_recording():
-    if not recording_state['is_recording']:
+    if not recording_state['is_recording'] or recording_state.get('stopping'):
         return jsonify({'error': 'Not recording'}), 400
+    recording_state['stopping'] = True
 
     recorder = recording_state['recorder']
-    duration = (datetime.datetime.now() - recording_state['session_start']).total_seconds()
+    end_time = datetime.datetime.now()
+    duration = (end_time - recording_state['session_start']).total_seconds()
+
+    packet_loss = _drain_resends()
     samples = recording_state['samples_received']
 
     if recorder:
         footers = [
-            f"# End Time: {datetime.datetime.now().isoformat()}",
+            f"# End Time: {end_time.isoformat()}",
             f"# Total Samples: {samples}",
-            f"# Sync Offsets: {json.dumps(recording_state['sync_offsets'])}"
+            f"# Sync Offsets: {json.dumps(recording_state['sync_offsets'])}",
+            f"# Packet Loss: {json.dumps(packet_loss)}",
         ]
         recorder.stop(footers)
+        if any(d['recovered'] for d in packet_loss.values()):
+            _reorder_recovered_rows(recorder.filepath)
 
     recording_state['is_recording'] = False
     recording_state['recorder'] = None
     recording_state['session_start'] = None
+    recording_state['tracker'] = None
+    recording_state['stopping'] = False
 
     return jsonify({
         'success': True,
         'duration': duration,
-        'samples_recorded': samples
+        'samples_recorded': samples,
+        'packet_loss': packet_loss,
     })
+
+
+def _reorder_recovered_rows(path):
+    """Resent rows were appended when they arrived; put each device's rows
+    back in millis_time order. Every row keeps its slot in the arrival
+    interleave, so only rows of the same device swap places."""
+    with open(path) as f:
+        lines = f.readlines()
+    data_idx = [i for i, l in enumerate(lines)
+                if l.strip() and not l.startswith('#') and not l.startswith('timestamp,')]
+    per_dev = {}
+    for i in data_idx:
+        dev = lines[i].split(',', 3)[1]
+        per_dev.setdefault(dev, []).append(lines[i])
+    for rows in per_dev.values():
+        rows.sort(key=lambda l: int(l.split(',', 3)[2]))
+    queues = {dev: iter(rows) for dev, rows in per_dev.items()}
+    for i in data_idx:
+        lines[i] = next(queues[lines[i].split(',', 3)[1]])
+    tmp = path + '.tmp'
+    with open(tmp, 'w') as f:
+        f.writelines(lines)
+    os.replace(tmp, path)
+
+
+def _drain_resends():
+    """Keep receiving for a moment after Stop so missing packets can arrive."""
+    tracker = recording_state.get('tracker')
+    if tracker is None:
+        return {}
+    tracker.freeze()
+    if tracker.has_devices():
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < STOP_DRAIN_MAX_S:
+            if time.monotonic() - t0 >= STOP_DRAIN_MIN_S and tracker.pending() == 0:
+                break
+            time.sleep(0.05)
+    tracker.finish()
+    return tracker.summary()
 
 @app.route('/api/sync', methods=['POST'])
 def trigger_sync():
@@ -1257,6 +1445,7 @@ def shutdown_pi():
         recording_state['is_recording'] = False
         recording_state['recorder'] = None
         recording_state['session_start'] = None
+        recording_state['tracker'] = None
 
     cmd = ['sudo', 'shutdown', '-r', 'now'] if action == 'reboot' else ['sudo', 'shutdown', 'now']
 

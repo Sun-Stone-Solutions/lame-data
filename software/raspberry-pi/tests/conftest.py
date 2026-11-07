@@ -81,6 +81,8 @@ def reset_recording_state():
             'samples_received': 0,
             'device_status': {},
             'sync_offsets': {},
+            'tracker': None,
+            'stopping': False,
         })
 
     _reset()

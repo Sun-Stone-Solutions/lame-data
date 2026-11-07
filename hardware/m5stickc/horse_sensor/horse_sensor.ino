@@ -9,7 +9,7 @@
 // Bump this when shipping a firmware-affecting change. The Pi reads this
 // string verbatim from the source file and compares it against what each
 // stick reports over BAT to drive the fleet-update banner.
-const char* FIRMWARE_VERSION = "1.0.6";
+const char* FIRMWARE_VERSION = "1.1.0";
 
 // Device ID derived from hardware MAC address
 String deviceID;
@@ -43,9 +43,24 @@ unsigned long syncMillis = 0;
 bool syncReceived = false;
 const unsigned long BATTERY_UPDATE_INTERVAL = 30000;
 
-// Batching
-String batchBuffer[BATCH_SIZE];
+// Batching. Every packet gets a sequence number and the last RING_PACKETS
+// (~10 s) are kept as raw samples so the Pi can ask for any it missed
+// ("RESEND,<seq>,<seq>,..."). The Pi assumes a window of 120 packets, a little
+// under the ring size, so it never asks for a slot that is being refilled.
+struct RawSample {
+  uint32_t t;
+  int16_t v[6];  // ax, ay, az, gx, gy, gz
+};
+struct Packet {
+  uint32_t seq;
+  uint8_t n;
+  RawSample s[BATCH_SIZE];
+};
+const int RING_PACKETS = 128;
+Packet ring[RING_PACKETS];
+uint32_t nextSeq = 0;
 int batchCount = 0;
+char bootId[9];  // random per boot so the Pi can tell a restarted sequence
 unsigned long lastSendTime = 0;
 
 // Connection management
@@ -155,6 +170,7 @@ void setup() {
 
   // Get unique device ID from hardware
   deviceID = getDeviceID();
+  snprintf(bootId, sizeof(bootId), "%08lx", (unsigned long)esp_random());
 
   // Turn off screen immediately after initialization
   M5.Lcd.fillScreen(BLACK);
@@ -459,9 +475,8 @@ void loop() {
     ArduinoOTA.handle();
 
     // Check for incoming sync broadcast (non-blocking)
-    int packetSize = udp.parsePacket();
-    if (packetSize > 0) {
-      char incomingPacket[64];
+    while (udp.parsePacket() > 0) {
+      char incomingPacket[256];
       int len = udp.read(incomingPacket, sizeof(incomingPacket) - 1);
       if (len > 0) {
         incomingPacket[len] = '\0';
@@ -475,6 +490,8 @@ void loop() {
           udp.beginPacket(currentPiIP, udpPort);
           udp.print(ackBuffer);
           udp.endPacket();
+        } else if (strncmp(incomingPacket, "RESEND,", 7) == 0) {
+          handleResend(incomingPacket + 7);
         }
       }
     }
@@ -497,25 +514,20 @@ void loop() {
       int16_t rawGy = (int16_t)((buf[10] << 8) | buf[11]);
       int16_t rawGz = (int16_t)((buf[12] << 8) | buf[13]);
 
-      float accX = rawAx * M5.IMU.aRes;
-      float accY = rawAy * M5.IMU.aRes;
-      float accZ = rawAz * M5.IMU.aRes;
-      float gyroX = rawGx * M5.IMU.gRes;
-      float gyroY = rawGy * M5.IMU.gRes;
-      float gyroZ = rawGz * M5.IMU.gRes;
-
       // Estimate timestamp: oldest sample first
       unsigned long sampleTime = now - (unsigned long)(fifoSamples - 1 - i) * (SAMPLE_INTERVAL_US / 1000);
 
-      char sample[128];
-      snprintf(sample, sizeof(sample), "%s,%lu,%.3f,%.3f,%.3f,%.2f,%.2f,%.2f",
-               deviceID.c_str(), sampleTime, accX, accY, accZ, gyroX, gyroY, gyroZ);
-      batchBuffer[batchCount] = String(sample);
+      Packet& p = ring[nextSeq % RING_PACKETS];
+      if (batchCount == 0) p.seq = nextSeq;
+      RawSample& rs = p.s[batchCount];
+      rs.t = sampleTime;
+      rs.v[0] = rawAx; rs.v[1] = rawAy; rs.v[2] = rawAz;
+      rs.v[3] = rawGx; rs.v[4] = rawGy; rs.v[5] = rawGz;
       batchCount++;
+      p.n = batchCount;
 
       if (batchCount >= BATCH_SIZE) {
         sendBatch();
-        batchCount = 0;
         lastSendTime = millis();
       }
     }
@@ -529,7 +541,6 @@ void loop() {
     // Send remaining partial batch if interval elapsed
     if (batchCount > 0 && (millis() - lastSendTime >= SEND_INTERVAL)) {
       sendBatch();
-      batchCount = 0;
       lastSendTime = millis();
     }
 
@@ -563,17 +574,42 @@ void loop() {
 
 void sendBatch() {
   if (batchCount == 0) return;
-  
-  udp.beginPacket(currentPiIP, udpPort);
-  
-  for (int i = 0; i < batchCount; i++) {
-    udp.print(batchBuffer[i]);
-    if (i < batchCount - 1) {
-      udp.print("|");
-    }
+  sendPacket(ring[nextSeq % RING_PACKETS]);
+  nextSeq++;
+  batchCount = 0;
+}
+
+// "D,<device>,<boot>,<seq>|<sample>|<sample>..." — each sample is the same
+// CSV the Pi has always written: id,millis,ax,ay,az,gx,gy,gz.
+void sendPacket(const Packet& p) {
+  static char out[1500];
+  int len = snprintf(out, sizeof(out), "D,%s,%s,%lu",
+                     deviceID.c_str(), bootId, (unsigned long)p.seq);
+  for (int i = 0; i < p.n && len < (int)sizeof(out); i++) {
+    const RawSample& rs = p.s[i];
+    len += snprintf(out + len, sizeof(out) - len, "|%s,%lu,%.3f,%.3f,%.3f,%.2f,%.2f,%.2f",
+                    deviceID.c_str(), (unsigned long)rs.t,
+                    rs.v[0] * M5.IMU.aRes, rs.v[1] * M5.IMU.aRes, rs.v[2] * M5.IMU.aRes,
+                    rs.v[3] * M5.IMU.gRes, rs.v[4] * M5.IMU.gRes, rs.v[5] * M5.IMU.gRes);
   }
-  
+  if (len >= (int)sizeof(out)) len = sizeof(out) - 1;
+  udp.beginPacket(currentPiIP, udpPort);
+  udp.write((const uint8_t*)out, len);
   udp.endPacket();
+}
+
+// Only complete packets still in the ring are resent; anything older has been
+// overwritten and the Pi counts it lost.
+void handleResend(char* list) {
+  char* tok = strtok(list, ",");
+  while (tok) {
+    uint32_t seq = strtoul(tok, NULL, 10);
+    if (seq < nextSeq && nextSeq - seq <= RING_PACKETS) {
+      const Packet& p = ring[seq % RING_PACKETS];
+      if (p.seq == seq) sendPacket(p);
+    }
+    tok = strtok(NULL, ",");
+  }
 }
 
 void sendBatteryStatus() {
