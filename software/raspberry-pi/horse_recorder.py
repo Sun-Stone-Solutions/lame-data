@@ -7,6 +7,7 @@ import os
 import subprocess
 import threading
 import time
+import shutil
 import json
 import csv
 import math
@@ -56,6 +57,7 @@ class BufferedRecorder:
         self.running = False
         self.flush_thread = None
         self.total_samples = 0
+        self.error = None
 
     def start(self, header_lines):
         """Open file, write headers, start flush thread"""
@@ -79,13 +81,23 @@ class BufferedRecorder:
             self._flush()
 
     def _flush(self):
-        """Write all buffered lines to disk"""
+        """Write all buffered lines to disk. On a write error (e.g. SD card
+        full) the lines stay buffered for the next attempt and the error is
+        kept in self.error for /api/status."""
         with self.lock:
             if self.buffer and self.file:
-                while self.buffer:
-                    self.file.write(self.buffer.popleft())
-                self.file.flush()
-                os.fsync(self.file.fileno())
+                try:
+                    self._write_lines(list(self.buffer))
+                except OSError as e:
+                    self.error = str(e)
+                    return
+                self.buffer.clear()
+                self.error = None
+
+    def _write_lines(self, lines):
+        self.file.writelines(lines)
+        self.file.flush()
+        os.fsync(self.file.fileno())
 
     def stop(self, footer_lines=None):
         """Flush remaining data, write footers, close file"""
@@ -96,13 +108,14 @@ class BufferedRecorder:
         # Final flush
         self._flush()
 
-        # Write footers
-        if footer_lines and self.file:
-            for line in footer_lines:
-                self.file.write(line + '\n')
-
         if self.file:
-            self.file.close()
+            try:
+                if footer_lines:
+                    for line in footer_lines:
+                        self.file.write(line + '\n')
+                self.file.close()
+            except OSError as e:
+                self.error = self.error or str(e)
             self.file = None
 
 
@@ -217,6 +230,19 @@ recording_state = {
 }
 
 STOP_DRAIN_MIN_S = 0.25
+# Five sensors with gyro write ~80 bytes/row x 1250 rows/s ~= 6 MB a minute.
+RECORD_BYTES_PER_MIN = 6_000_000
+DISK_LOW_BYTES = 500_000_000
+
+
+def disk_status():
+    try:
+        free = shutil.disk_usage(DATA_DIR).free
+    except OSError:
+        return None
+    return {'free_bytes': free,
+            'minutes_left': free // RECORD_BYTES_PER_MIN,
+            'low': free < DISK_LOW_BYTES}
 STOP_DRAIN_MAX_S = 2.0
 
 # Module-level ref to the listener socket so send_sync_broadcast() can use it
@@ -531,7 +557,9 @@ def status():
         'device_status': recording_state['device_status'],
         'location': recording_state['location'],
         'notes': recording_state['notes'],
-        'sync_offsets': recording_state['sync_offsets']
+        'sync_offsets': recording_state['sync_offsets'],
+        'disk': disk_status(),
+        'write_error': recording_state['recorder'].error if recording_state['recorder'] else None,
     }
     
     if recording_state['session_start']:
@@ -719,6 +747,7 @@ def stop_recording():
     recording_state['stopping'] = True
 
     recorder = recording_state['recorder']
+    write_error = None
     end_time = datetime.datetime.now()
     duration = (end_time - recording_state['session_start']).total_seconds()
 
@@ -733,6 +762,7 @@ def stop_recording():
             f"# Packet Loss: {json.dumps(packet_loss)}",
         ]
         recorder.stop(footers)
+        write_error = recorder.error
         if any(d['recovered'] for d in packet_loss.values()):
             try:
                 _reorder_recovered_rows(recorder.filepath)
@@ -751,6 +781,7 @@ def stop_recording():
         'duration': duration,
         'samples_recorded': samples,
         'packet_loss': packet_loss,
+        'write_error': write_error,
     })
 
 

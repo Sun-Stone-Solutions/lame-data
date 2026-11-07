@@ -128,6 +128,11 @@
             font-size: 0.9rem;
         }
 
+        .disk-banner.critical {
+            background: color-mix(in srgb, var(--ctp-red, crimson) 18%, var(--pico-card-background-color));
+            border-left-color: var(--ctp-red, crimson);
+        }
+
         /* Firmware update banner */
         .firmware-banner {
             padding: 0.75rem 1rem;
@@ -219,6 +224,13 @@
                 <a href="/settings">Settings</a>
             </div>
         </header>
+
+        <div id="diskBanner" class="firmware-banner disk-banner" style="display:none;">
+            <div class="firmware-banner-text">
+                <div class="firmware-banner-title" id="diskBannerTitle"></div>
+                <div class="firmware-banner-detail" id="diskBannerDetail"></div>
+            </div>
+        </div>
 
         <div id="firmwareBanner" class="firmware-banner" style="display:none;">
             <div class="firmware-banner-text">
@@ -446,8 +458,31 @@
 
                     updateHorseDiagram(data.device_status || {});
                     updateFirmwareBanner(data.device_status || {});
+                    updateDiskBanner(data.disk, data.write_error);
                     renderRunner();
                 });
+        }
+
+        function updateDiskBanner(disk, writeError) {
+            const banner = document.getElementById('diskBanner');
+            const title = document.getElementById('diskBannerTitle');
+            const detail = document.getElementById('diskBannerDetail');
+            if (writeError) {
+                banner.classList.add('critical');
+                title.textContent = "⚠ Can't save to the SD card";
+                detail.textContent = 'New data is being held in memory until it can be written. '
+                    + 'Stop soon and free up space. (' + writeError + ')';
+                banner.style.display = 'flex';
+            } else if (disk && disk.low) {
+                banner.classList.remove('critical');
+                const gb = (disk.free_bytes / 1e9).toFixed(1);
+                title.textContent = '⚠ SD card nearly full';
+                detail.textContent = `${gb} GB free — about ${disk.minutes_left} minutes of recording left. `
+                    + 'Copy old sessions off the Pi and remove them to make room.';
+                banner.style.display = 'flex';
+            } else {
+                banner.style.display = 'none';
+            }
         }
 
         function startRecording() {
