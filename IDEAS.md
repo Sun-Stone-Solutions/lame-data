@@ -122,3 +122,49 @@ Parking lot for features and refactors that aren't ready to implement yet. Move 
 - Manual: trigger an upgrade from the web UI on the Pi. Verify the test gate runs (look for `[3/5] Running tests...` in the response output), runtime-state files survive a pull that touches them, and the service restarts.
 
 **Tradeoff:** the web upgrade now takes the full 1–3 minutes (test gate + prebuild) instead of the current ~30 seconds, because today's faster path was faster only by skipping safety. That's the point — the elapsed timer we just added is exactly what makes the longer wait acceptable. One real downside: if `upgrade.sh` gets an interactive feature later, the wrapper would silently fail; the `[ -t 0 ]` guard pattern needs to be respected by every future contributor.
+
+---
+
+## Support M5StickS3 alongside the M5StickC Plus fleet
+
+**Status:** in progress — step 1 shipped in `55380fe` (firmware 1.1.1), needs a one-stick trial on a Plus. One StickS3 in hand; first use is the "butt" sensor.
+
+**Motivation:** M5StickC Plus is EOL, and the Plus2 is listed as EOL too, so the StickS3 is M5Stack's successor. The current fleet is 5 Plus sticks plus 1 S3, so for a while the Pi has to run a mixed fleet: same packets, two firmware builds. Goal: plug a brand-new S3 into the Pi, tap once, and it joins the fleet.
+
+**Decisions (agreed 2026-11-30):**
+- **Layout:** one sketch, one `FIRMWARE_VERSION`. `horse_sensor.ino` is shared; board-specific code sits behind `board.h` in `board_plus.cpp` / `board_s3.cpp`, each file wrapped in `#if CONFIG_IDF_TARGET_ESP32` / `..._ESP32S3`. No `#if`s in the shared code. Retiring the Plus = delete `board_plus.cpp`.
+- **200 Hz everywhere.** The BMI270 has no 250 Hz (100/200/400/800); the MPU6886 can't do 400 (1000/N: 500, 333, 250, 200). 200 is the highest shared rate. Plus moves 250 → 200 (`ODR_200Hz`) as its own commit after the step 1 trial. Plus at 500 was rejected: the 1 KB FIFO fills in ~146 ms against a ~100+ ms drain loop. Mixed-rate later (S3 legs at 400) stays possible because the rate is per board.
+- **First flash = one tap (option A).** Pi detects a new S3 on USB and shows "New StickS3 detected – Set up"; never flashes silently (a random ESP32-S3 looks identical on USB).
+- **Butt position:** new entry in device-config positions → bump `DEVICE_CONFIG_SCHEMA_VERSION` + migration + horse-diagram cell.
+
+**Build order:**
+1. ~~Refactor Plus code behind `board.h`, no behavior change~~ (done, `55380fe`). Trial: web upgrade, plug in ONE Plus, flash, check `v1.1.1` on screen, record side by side with an old stick, check battery/bolt/screen timeout.
+2. Plus 250 → 200 Hz (`SAMPLE_INTERVAL_US = 5000`), own commit + version bump.
+3. Pi: BAT field 8 = hardware type (`plus`/`s3`, default `plus` when missing). `firmware_manager`: FQBN map `{plus: m5stack:esp32:m5stack_stickc_plus (FIRMWARE_FQBN override), s3: m5stack:esp32:m5stack_sticks3}`, one build dir + `.bin` per board, `flash_fleet` picks the bin by type and refuses unknown types (today it would push the Plus bin to an S3). Butt position migration. Toolchain prep (M5Unified/M5GFX libs, core new enough for `m5stack_sticks3` — 3.3.10 works) runs in the background after service restart, NOT inside `/api/upgrade` (its prebuild step has a 300 s timeout that would block the restart).
+4. `board_s3.cpp`: M5Unified (`M5.Power`, `M5.Display`), BMI270 FIFO at 200 Hz, ±16g. Raw FIFO bypasses M5Unified's axis remap (StickS3: X=+Y, Y=-X) — rotate to match the Plus frame and verify side by side. Partitions: `default_8MB` (3 MB app slots with OTA; Plus stays `min_spiffs`). Turn off speaker/mic.
+5. USB setup flow: S3 enumerates as `/dev/ttyACM*` (native USB Serial/JTAG, not `ttyUSB*` like the Plus). Identify new vs known by USB serial (expected to be the MAC → device ID = last 3 bytes) without opening the port. Full-image flash with the Pi's `config.h`; `--after watchdog-reset` (Zephyr notes it won't boot the new image without a power cycle). If auto-download fails, UI says: hold the side button ~2 s until the green LED blinks. Update `flash-stick.sh` for `ttyACM` too.
+
+**Check on the real S3 first (Linux laptop):**
+- `udevadm info /dev/ttyACM0 | grep -i serial` shows the MAC? (step 5 depends on it)
+- `M5.Power.getVBUSVoltage()` clearly differs plugged vs unplugged? The OTA gate needs `charging: true`; M5Unified has a VBUS path for the M5PM1, unconfirmed on hardware.
+- Does flashing need the button-hold every time, and does it reboot afterward?
+
+**Interim:** until step 3 lands, do NOT let the Pi OTA-flash the S3 — unplug it before "Flash All Plugged-In".
+
+**Tests / Verification:** BAT parser: 7-field BAT → `plus`, 8-field → `s3`. `firmware_manager`: mixed targets → one build per board type; unknown type refused. Device-config migration test adds the butt position. On hardware: record 5 Plus + 1 S3 and compare sample spacing (5 ms) and a side-by-side strap test; OTA each board type once.
+
+**Tradeoff:** two board files to maintain until the Plus sticks retire. The BMI270 port is the real risk: different noise and filtering, so S3 data may not compare exactly with Plus data until checked side by side. Moving the Plus to 200 Hz loses a little hoof-impact sharpness (5 ms vs 4 ms) and makes 200 Hz sessions not directly comparable on peak impact with older 250 Hz ones.
+
+---
+
+## `/api/segment` hardcodes `sample_rate=194`
+
+**Status:** not started
+
+**Motivation:** `horse_recorder.py` calls `segment_gait(..., sample_rate=194)`, a leftover from the pre-FIFO polling firmware. Since `e4da3e3` the sticks sample at 250 Hz, so segment times and durations come out ~29% long and frequencies ~22% low. After the 200 Hz move it's ~3% off for new sessions but still wrong for 250 Hz history.
+
+**Sketch:** derive the rate per session from the median `millis` delta of the device rows being segmented; fall back to 200. Pin current behavior in a test first, per CLAUDE.md.
+
+**Tests / Verification:** synthetic CSV at 250 Hz and 200 Hz with a known gait change; boundaries land at the right seconds for both.
+
+**Tradeoff:** small; just not in scope of the StickS3 work.
