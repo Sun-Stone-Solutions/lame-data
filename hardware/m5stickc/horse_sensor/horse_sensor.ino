@@ -1,5 +1,4 @@
-#include <M5StickCPlus.h>
-#include <Wire.h>
+#include "board.h"
 #include <WiFi.h>
 #include <WiFiUdp.h>
 #include <ArduinoOTA.h>
@@ -9,7 +8,7 @@
 // Bump this when shipping a firmware-affecting change. The Pi reads this
 // string verbatim from the source file and compares it against what each
 // stick reports over BAT to drive the fleet-update banner.
-const char* FIRMWARE_VERSION = "1.1.0";
+const char* FIRMWARE_VERSION = "1.1.1";
 
 // Device ID derived from hardware MAC address
 String deviceID;
@@ -29,13 +28,6 @@ const uint16_t CTP_GREEN = 0xA714;
 WiFiUDP udp;
 unsigned long lastBatteryUpdate = 0;
 
-// IMU FIFO constants
-const uint8_t MPU6886_ADDR = 0x68;
-const uint8_t FIFO_COUNT_H = 0x72;
-const uint8_t FIFO_R_W = 0x74;
-const uint8_t INT_STATUS = 0x3A;
-const int FIFO_SAMPLE_BYTES = 14;  // 2 bytes each: ax,ay,az,temp,gx,gy,gz
-const unsigned long SAMPLE_INTERVAL_US = 4000;  // 250 Hz = 4ms per sample
 unsigned long fifoOverflows = 0;
 
 // Sync state
@@ -85,17 +77,6 @@ unsigned long lastPluggedInRefresh = 0;
 const unsigned long POWER_CHECK_INTERVAL = 2000;       // poll VBUS every 2s
 const unsigned long PLUGGED_IN_REFRESH_INTERVAL = 10000; // redraw battery % every 10s while plugged
 
-// AXP192 power-input-status register: bit 5 = VBUS present (USB plugged in).
-bool isUsbPowered() {
-  return (M5.Axp.Read8bit(0x00) & 0x20) != 0;
-}
-
-// AXP192 power-operation-mode register: bit 6 = battery actively charging.
-// Distinct from "plugged in but already full" — useful for accurate labeling.
-bool isChargingActive() {
-  return (M5.Axp.Read8bit(0x01) & 0x40) != 0;
-}
-
 // Battery percentage from the AXP's voltage reading. Linear voltage→% by
 // itself underestimates a fully charged battery: the AXP charges the cell
 // to 4.2 V, then enters maintenance mode where the resting voltage settles
@@ -104,7 +85,7 @@ bool isChargingActive() {
 // "charged," show 100%. Sanity floor of 80% guards against the brief moment
 // after plug-in when a low battery hasn't started actively charging yet.
 float computeBatteryPercent() {
-  float battVoltage = M5.Axp.GetBatVoltage();
+  float battVoltage = getBatteryVoltage();
   float pct = (battVoltage - 3.0) / (4.2 - 3.0) * 100;
   if (pct > 100) pct = 100;
   if (pct < 0) pct = 0;
@@ -162,11 +143,7 @@ String getDeviceID() {
 }
 
 void setup() {
-  M5.begin(true, true, false);
-  M5.IMU.Init();
-  M5.IMU.SetAccelFsr(M5.IMU.AFS_16G);
-  M5.IMU.enableFIFO(M5.IMU.ODR_250Hz);
-  M5.IMU.resetFIFO();
+  boardBegin();
 
   // Get unique device ID from hardware
   deviceID = getDeviceID();
@@ -174,7 +151,7 @@ void setup() {
 
   // Turn off screen immediately after initialization
   M5.Lcd.fillScreen(BLACK);
-  M5.Axp.ScreenBreath(0);
+  setScreenBrightness(0);
 
   // CPU optimization
   setCpuFrequencyMhz(80);
@@ -199,7 +176,7 @@ void setupOTA() {
 
   ArduinoOTA.onStart([]() {
     // Flash incoming — light the LCD so the user has visual confirmation.
-    M5.Axp.ScreenBreath(50);
+    setScreenBrightness(50);
     M5.Lcd.fillScreen(BLACK);
     M5.Lcd.setRotation(0);
     M5.Lcd.setTextSize(2);
@@ -318,7 +295,7 @@ void checkConnection() {
 
 void showStatus() {
   // Turn on screen
-  M5.Axp.ScreenBreath(50);
+  setScreenBrightness(50);
   displayOn = true;
   displayOnTime = millis();
 
@@ -395,7 +372,7 @@ void checkDisplayTimeout() {
 
   if (displayOn && (millis() - displayOnTime > DISPLAY_TIMEOUT)) {
     // Turn off display after timeout
-    M5.Axp.ScreenBreath(0);
+    setScreenBrightness(0);
     M5.Lcd.fillScreen(BLACK);
     displayOn = false;
   }
@@ -426,34 +403,6 @@ void checkPowerState() {
   }
 
   usbPowered = nowUsb;
-}
-
-uint16_t readFIFOCount() {
-  Wire1.beginTransmission(MPU6886_ADDR);
-  Wire1.write(FIFO_COUNT_H);
-  Wire1.endTransmission(false);
-  Wire1.requestFrom((uint8_t)MPU6886_ADDR, (uint8_t)2);
-  uint16_t count = (Wire1.read() << 8) | Wire1.read();
-  return count;
-}
-
-void readFIFOSample(uint8_t buf[14]) {
-  Wire1.beginTransmission(MPU6886_ADDR);
-  Wire1.write(FIFO_R_W);
-  Wire1.endTransmission(false);
-  Wire1.requestFrom((uint8_t)MPU6886_ADDR, (uint8_t)14);
-  for (int i = 0; i < 14; i++) {
-    buf[i] = Wire1.read();
-  }
-}
-
-bool checkFIFOOverflow() {
-  Wire1.beginTransmission(MPU6886_ADDR);
-  Wire1.write(INT_STATUS);
-  Wire1.endTransmission(false);
-  Wire1.requestFrom((uint8_t)MPU6886_ADDR, (uint8_t)1);
-  uint8_t status = Wire1.read();
-  return (status >> 4) & 0x01;  // Bit 4 = FIFO overflow
 }
 
 void loop() {
@@ -497,22 +446,12 @@ void loop() {
     }
 
     // Drain all available samples from the IMU FIFO
-    uint16_t fifoBytes = readFIFOCount();
-    int fifoSamples = fifoBytes / FIFO_SAMPLE_BYTES;
+    int fifoSamples = imuSamplesAvailable();
     unsigned long now = millis();
 
     for (int i = 0; i < fifoSamples; i++) {
-      uint8_t buf[14];
-      readFIFOSample(buf);
-
-      // Parse raw 14 bytes: ax(2), ay(2), az(2), temp(2), gx(2), gy(2), gz(2)
-      int16_t rawAx = (int16_t)((buf[0]  << 8) | buf[1]);
-      int16_t rawAy = (int16_t)((buf[2]  << 8) | buf[3]);
-      int16_t rawAz = (int16_t)((buf[4]  << 8) | buf[5]);
-      // buf[6..7] = temp, skip
-      int16_t rawGx = (int16_t)((buf[8]  << 8) | buf[9]);
-      int16_t rawGy = (int16_t)((buf[10] << 8) | buf[11]);
-      int16_t rawGz = (int16_t)((buf[12] << 8) | buf[13]);
+      int16_t raw[6];
+      imuReadSample(raw);
 
       // Estimate timestamp: oldest sample first
       unsigned long sampleTime = now - (unsigned long)(fifoSamples - 1 - i) * (SAMPLE_INTERVAL_US / 1000);
@@ -521,8 +460,7 @@ void loop() {
       if (batchCount == 0) p.seq = nextSeq;
       RawSample& rs = p.s[batchCount];
       rs.t = sampleTime;
-      rs.v[0] = rawAx; rs.v[1] = rawAy; rs.v[2] = rawAz;
-      rs.v[3] = rawGx; rs.v[4] = rawGy; rs.v[5] = rawGz;
+      memcpy(rs.v, raw, sizeof(rs.v));
       batchCount++;
       p.n = batchCount;
 
@@ -533,9 +471,9 @@ void loop() {
     }
 
     // Check for FIFO overflow (samples were lost)
-    if (checkFIFOOverflow()) {
+    if (imuOverflowed()) {
       fifoOverflows++;
-      M5.IMU.resetFIFO();
+      imuReset();
     }
 
     // Send remaining partial batch if interval elapsed
@@ -583,14 +521,16 @@ void sendBatch() {
 // CSV the Pi has always written: id,millis,ax,ay,az,gx,gy,gz.
 void sendPacket(const Packet& p) {
   static char out[1500];
+  const float aRes = imuAccelRes();
+  const float gRes = imuGyroRes();
   int len = snprintf(out, sizeof(out), "D,%s,%s,%lu",
                      deviceID.c_str(), bootId, (unsigned long)p.seq);
   for (int i = 0; i < p.n && len < (int)sizeof(out); i++) {
     const RawSample& rs = p.s[i];
     len += snprintf(out + len, sizeof(out) - len, "|%s,%lu,%.3f,%.3f,%.3f,%.2f,%.2f,%.2f",
                     deviceID.c_str(), (unsigned long)rs.t,
-                    rs.v[0] * M5.IMU.aRes, rs.v[1] * M5.IMU.aRes, rs.v[2] * M5.IMU.aRes,
-                    rs.v[3] * M5.IMU.gRes, rs.v[4] * M5.IMU.gRes, rs.v[5] * M5.IMU.gRes);
+                    rs.v[0] * aRes, rs.v[1] * aRes, rs.v[2] * aRes,
+                    rs.v[3] * gRes, rs.v[4] * gRes, rs.v[5] * gRes);
   }
   if (len >= (int)sizeof(out)) len = sizeof(out) - 1;
   udp.beginPacket(currentPiIP, udpPort);
@@ -613,7 +553,7 @@ void handleResend(char* list) {
 }
 
 void sendBatteryStatus() {
-  float battVoltage = M5.Axp.GetBatVoltage();
+  float battVoltage = getBatteryVoltage();
   float battPercent = computeBatteryPercent();
 
   // Report "charging" as 1 when VBUS is present AND the battery is actively
