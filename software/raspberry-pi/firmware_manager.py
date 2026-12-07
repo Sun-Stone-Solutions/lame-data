@@ -44,6 +44,23 @@ FIRMWARE_BIN = BUILD_DIR / 'horse_sensor.bin'
 # and override via FIRMWARE_FQBN in the Pi's .env file — no code change.
 FQBN = os.getenv('FIRMWARE_FQBN', 'm5stack:esp32:m5stack_stickc_plus')
 
+# One firmware build per hardware type a stick reports in BAT field 8.
+# Partition schemes must include a second app slot or OTA fails at
+# Update.begin(): the Plus core defaults to `huge_app` (no OTA slot).
+DEFAULT_BOARD = 'plus'
+BOARDS = {
+    'plus': {'fqbn': FQBN, 'partitions': 'min_spiffs'},
+    's3': {'fqbn': 'm5stack:esp32:m5stack_sticks3', 'partitions': 'default_8MB'},
+}
+
+
+def firmware_bin(board=DEFAULT_BOARD):
+    """Cached application image for a board. The Plus keeps the original
+    path so a Pi's existing cache and /api/firmware/upload stay valid."""
+    if board == DEFAULT_BOARD:
+        return FIRMWARE_BIN
+    return BUILD_DIR / f'horse_sensor_{board}.bin'
+
 # Regex that pulls the FIRMWARE_VERSION constant out of the .ino source. Lives
 # here, not scattered across modules, so a version-scheme change is one edit.
 _VERSION_RE = re.compile(
@@ -191,8 +208,8 @@ def write_generated_config(env=None, pi_ip=None):
 # Subprocess-touching — call from a background thread, not request handlers
 # ---------------------------------------------------------------------------
 
-def build_bin():
-    """Generate config.h, invoke arduino-cli compile, copy .bin to BUILD_DIR.
+def build_bin(board=DEFAULT_BOARD):
+    """Generate config.h, compile for `board`, copy .bin to firmware_bin(board).
 
     Raises RuntimeError on any failure with a message suitable for surfacing
     to the UI.
@@ -208,19 +225,16 @@ def build_bin():
             'Run `sudo ./install.sh` on the Pi to install the toolchain.'
         )
 
+    spec = BOARDS[board]
     write_generated_config()
-    BUILD_DIR.mkdir(exist_ok=True)
+    out_dir = BUILD_DIR / board
+    out_dir.mkdir(parents=True, exist_ok=True)
 
     cmd = [
         'arduino-cli', 'compile',
-        '--fqbn', FQBN,
-        # Force a partition scheme that includes a second app slot. The
-        # M5Stack core's default for the M5StickC Plus is `huge_app` — one
-        # 3 MB app partition with no OTA slot, which silently breaks OTA at
-        # Update.begin(). `min_spiffs` gives ~1.9 MB per app slot, plenty
-        # for our 1 MB image and future growth.
-        '--build-property', 'build.partitions=min_spiffs',
-        '--output-dir', str(BUILD_DIR),
+        '--fqbn', spec['fqbn'],
+        '--build-property', f"build.partitions={spec['partitions']}",
+        '--output-dir', str(out_dir),
         str(FIRMWARE_SRC_DIR),
     ]
     started = datetime.datetime.now()
@@ -248,7 +262,7 @@ def build_bin():
     # results in a corrupt-firmware reject after the OTA handshake succeeds
     # (which is what bit us once already).
     produced = [
-        p for p in BUILD_DIR.glob('*.ino.bin')
+        p for p in out_dir.glob('*.ino.bin')
         if not p.name.endswith(('.bootloader.bin', '.partitions.bin', '.merged.bin'))
     ]
     if not produced:
@@ -257,9 +271,7 @@ def build_bin():
         # Multiple sketches in the build dir — pick the freshest. Shouldn't
         # happen with a single-sketch build but be explicit.
         produced.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-    chosen = produced[0]
-    if chosen != FIRMWARE_BIN:
-        shutil.copy2(chosen, FIRMWARE_BIN)
+    shutil.copy2(produced[0], firmware_bin(board))
 
 
 def _find_espota():
@@ -278,15 +290,17 @@ def _find_espota():
     return sorted(candidates, reverse=True)[0] if candidates else None
 
 
-def flash_device(device_id, device_ip, password, progress_callback=None):
-    """Push FIRMWARE_BIN to a single stick via espota.py. Blocks until the
+def flash_device(device_id, device_ip, password, progress_callback=None,
+                 board=DEFAULT_BOARD):
+    """Push firmware_bin(board) to a single stick via espota.py. Blocks until the
     subprocess exits. progress_callback (if given) is called with an int 0-100
     as espota.py reports progress lines.
 
     Raises RuntimeError with a short message on failure — caller is expected
     to catch and record it in flash_state.
     """
-    if not FIRMWARE_BIN.exists():
+    image = firmware_bin(board)
+    if not image.exists():
         raise RuntimeError('firmware binary missing — run build first')
 
     espota = _find_espota()
@@ -300,7 +314,7 @@ def flash_device(device_id, device_ip, password, progress_callback=None):
         'python3', '-u', str(espota),  # -u: unbuffered, so progress reaches us in real time
         '--ip', device_ip,
         '--auth', password,
-        '--file', str(FIRMWARE_BIN),
+        '--file', str(image),
         '--progress',                    # without this espota emits no per-byte updates
     ]
     proc = subprocess.Popen(
@@ -343,7 +357,8 @@ def flash_device(device_id, device_ip, password, progress_callback=None):
 # Orchestration — called from the API layer in a background thread
 # ---------------------------------------------------------------------------
 
-def flash_fleet(targets, password, device_ip_lookup, current_versions=None):
+def flash_fleet(targets, password, device_ip_lookup, current_versions=None,
+                boards=None):
     """Sequentially flash a list of (device_id, device_ip) tuples. Updates
     flash_state per-device so the UI polling endpoint has progress to show.
 
@@ -351,10 +366,14 @@ def flash_fleet(targets, password, device_ip_lookup, current_versions=None):
     seen from a device (injected by horse_recorder's caller so we don't need
     a hard dep on its internal state).
 
+    `boards` maps device_id -> hardware type (BAT field 8); missing means
+    DEFAULT_BOARD. Each type is built once and only its sticks get its image.
+
     Raises nothing — individual failures are recorded per-device; callers
     should check flash_state['targets'] after the fleet run.
     """
     current_versions = current_versions or {}
+    boards = boards or {}
 
     with _flash_lock:
         flash_state['active'] = True
@@ -373,39 +392,48 @@ def flash_fleet(targets, password, device_ip_lookup, current_versions=None):
             for device_id in targets
         }
 
-    try:
-        build_bin()
-    except RuntimeError as e:
-        # Build failure means no device can flash — mark every target failed.
-        with _flash_lock:
-            for device_id in flash_state['targets']:
-                flash_state['targets'][device_id]['state'] = 'failed'
-                flash_state['targets'][device_id]['error'] = f'build: {e}'
-            flash_state['stage'] = 'done'
-            flash_state['active'] = False
-            flash_state['finished_at'] = datetime.datetime.now().isoformat()
-        return
-
-    with _flash_lock:
-        flash_state['stage'] = 'flashing'
-
+    by_board = {}
     for device_id in targets:
-        device_ip = device_ip_lookup(device_id)
-        if not device_ip:
+        board = boards.get(device_id, DEFAULT_BOARD)
+        if board not in BOARDS:
             _set_target(device_id, state='failed',
-                        error='no known IP for device (not connected recently)')
+                        error=f'unknown hardware type {board!r}')
+            continue
+        by_board.setdefault(board, []).append(device_id)
+
+    for board, device_ids in by_board.items():
+        with _flash_lock:
+            flash_state['stage'] = 'building'
+            flash_state['build_started_at'] = datetime.datetime.now().isoformat()
+            flash_state['expected_build_seconds'] = _last_build_duration_seconds
+        try:
+            build_bin(board)
+        except RuntimeError as e:
+            for device_id in device_ids:
+                _set_target(device_id, state='failed', error=f'build: {e}')
             continue
 
-        _set_target(device_id, state='running', progress=0)
+        with _flash_lock:
+            flash_state['stage'] = 'flashing'
 
-        def cb(pct, _id=device_id):
-            _set_target(_id, progress=pct)
+        for device_id in device_ids:
+            device_ip = device_ip_lookup(device_id)
+            if not device_ip:
+                _set_target(device_id, state='failed',
+                            error='no known IP for device (not connected recently)')
+                continue
 
-        try:
-            flash_device(device_id, device_ip, password, progress_callback=cb)
-            _set_target(device_id, state='done', progress=100)
-        except Exception as e:
-            _set_target(device_id, state='failed', error=str(e))
+            _set_target(device_id, state='running', progress=0)
+
+            def cb(pct, _id=device_id):
+                _set_target(_id, progress=pct)
+
+            try:
+                flash_device(device_id, device_ip, password,
+                             progress_callback=cb, board=board)
+                _set_target(device_id, state='done', progress=100)
+            except Exception as e:
+                _set_target(device_id, state='failed', error=str(e))
 
     with _flash_lock:
         flash_state['stage'] = 'done'

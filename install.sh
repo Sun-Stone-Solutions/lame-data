@@ -225,10 +225,11 @@ else
         fi
 
         # Firmware library dependencies. The board core alone doesn't include
-        # the M5StickCPlus headers — without these the .ino won't compile.
+        # the M5StickCPlus headers (Plus) or M5Unified/M5GFX (StickS3) —
+        # without these the .ino won't compile.
         # arduino-cli lib install is idempotent so safe to rerun.
         echo "  Installing Arduino library dependencies..."
-        sudo -u "$REPO_OWNER_FW" arduino-cli lib install "M5StickCPlus"
+        sudo -u "$REPO_OWNER_FW" arduino-cli lib install "M5StickCPlus" "M5Unified" "M5GFX"
 
         # Pre-build the firmware so the first fleet-flash button click on
         # the web UI skips the arduino-cli compile (~30s on a cold cache).

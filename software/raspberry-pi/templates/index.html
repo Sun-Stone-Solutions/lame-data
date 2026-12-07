@@ -96,6 +96,7 @@
         .pos-withers  { grid-column: 2; }
         .pos-girth    { grid-column: 2; }
         .pos-lh       { grid-column: 1; }
+        .pos-croup    { grid-column: 2; }
         .pos-rh       { grid-column: 3; }
 
         /* Protocols */
@@ -266,6 +267,10 @@
                     <span class="pos-label">Left Hind</span>
                     <span class="pos-detail">---</span>
                 </div>
+                <div class="horse-pos pos-croup pos-none" id="hp-croup">
+                    <span class="pos-label">Croup</span>
+                    <span class="pos-detail">---</span>
+                </div>
                 <div class="horse-pos pos-rh pos-none" id="hp-right_rear">
                     <span class="pos-label">Right Hind</span>
                     <span class="pos-detail">---</span>
@@ -388,7 +393,7 @@
         }
 
         function updateHorseDiagram(deviceStatus) {
-            const positions = ['poll', 'left_front', 'right_front', 'withers', 'girth', 'left_rear', 'right_rear'];
+            const positions = ['poll', 'left_front', 'right_front', 'withers', 'girth', 'left_rear', 'croup', 'right_rear'];
 
             for (const pos of positions) {
                 const el = document.getElementById('hp-' + pos);

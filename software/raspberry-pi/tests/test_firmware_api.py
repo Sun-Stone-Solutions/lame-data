@@ -82,9 +82,10 @@ def test_firmware_status_returns_expected_shape(client):
     # Exactly the keys the frontend expects.
     assert set(data.keys()) == {
         'available_version', 'toolchain_installed',
-        'build_bin_exists', 'ota_enabled',
+        'build_bin_exists', 'builds', 'ota_enabled',
     }
     assert data['available_version'] is not None
+    assert set(data['builds'].keys()) == {'plus', 's3'}
 
 
 # ---------------------------------------------------------------------------
@@ -174,11 +175,12 @@ def test_flash_kicks_off_orchestration(
 
     called_with = {}
 
-    def fake_flash_fleet(targets, password, device_ip_lookup, current_versions):
+    def fake_flash_fleet(targets, password, device_ip_lookup, current_versions, boards):
         called_with.update({
             'targets': list(targets),
             'password': password,
             'versions': current_versions,
+            'boards': boards,
         })
 
     monkeypatch.setattr(firmware_manager, 'flash_fleet', fake_flash_fleet)
@@ -192,6 +194,7 @@ def test_flash_kicks_off_orchestration(
     assert called_with['targets'] == ['DEV002']
     assert called_with['password'] == 'testpw'
     assert called_with['versions'] == {'DEV002': '0.0.1'}
+    assert called_with['boards'] == {'DEV002': 'plus'}
 
 
 def test_flash_status_exposes_orchestration_state(client, reset_recording_state):
@@ -203,3 +206,114 @@ def test_flash_status_exposes_orchestration_state(client, reset_recording_state)
     body = client.get('/api/firmware/flash_status').get_json()
     assert body['active'] is True
     assert body['targets']['DEV001']['progress'] == 42
+
+
+# ---------------------------------------------------------------------------
+# Mixed Plus / StickS3 fleet
+# ---------------------------------------------------------------------------
+
+def test_bat_packet_without_field_8_is_a_plus(reset_recording_state):
+    horse_recorder.handle_packet("BAT,AAA111,4.10,90,0,1,1.1.1", '10.0.0.9')
+    assert horse_recorder.recording_state['device_status']['AAA111']['hardware'] == 'plus'
+
+
+def test_bat_packet_field_8_sets_hardware(reset_recording_state):
+    horse_recorder.handle_packet("BAT,D4DFB8,4.10,90,0,1,1.2.0,s3", '10.0.0.9')
+    status = horse_recorder.recording_state['device_status']['D4DFB8']
+    assert status['hardware'] == 's3'
+    assert status['firmware_version'] == '1.2.0'
+
+
+def test_status_endpoint_exposes_hardware(client, reset_recording_state):
+    horse_recorder.handle_packet("BAT,D4DFB8,4.10,90,0,1,1.2.0,s3", '10.0.0.9')
+    data = client.get('/api/status').get_json()
+    assert data['device_status']['D4DFB8']['hardware'] == 's3'
+
+
+def test_flash_passes_each_devices_hardware(client, reset_recording_state, monkeypatch):
+    monkeypatch.setattr(firmware_manager, 'toolchain_installed', lambda: True)
+    monkeypatch.setenv('OTA_PASSWORD', 'testpw')
+    _set_device_status('PLUS01', firmware_version='0.0.1')
+    _set_device_status('S3DEV1', firmware_version='0.0.1', hardware='s3')
+
+    called_with = {}
+    monkeypatch.setattr(firmware_manager, 'flash_fleet',
+                        lambda **kw: called_with.update(kw))
+    client.post('/api/firmware/flash', json={'all_plugged_in': True})
+    import time; time.sleep(0.1)
+    assert called_with['boards'] == {'PLUS01': 'plus', 'S3DEV1': 's3'}
+
+
+@pytest.fixture
+def fake_toolchain(monkeypatch):
+    """Record build/flash calls instead of running arduino-cli and espota."""
+    calls = {'builds': [], 'flashes': []}
+    monkeypatch.setattr(firmware_manager, 'build_bin',
+                        lambda board='plus': calls['builds'].append(board))
+    monkeypatch.setattr(
+        firmware_manager, 'flash_device',
+        lambda device_id, ip, pw, progress_callback=None, board='plus':
+            calls['flashes'].append((device_id, board)))
+    return calls
+
+
+def test_flash_fleet_builds_each_board_once(fake_toolchain):
+    firmware_manager.flash_fleet(
+        targets=['P1', 'S1', 'P2'], password='pw',
+        device_ip_lookup=lambda d: '10.0.0.2',
+        boards={'P1': 'plus', 'S1': 's3', 'P2': 'plus'},
+    )
+    assert sorted(fake_toolchain['builds']) == ['plus', 's3']
+    assert sorted(fake_toolchain['flashes']) == [('P1', 'plus'), ('P2', 'plus'), ('S1', 's3')]
+    assert all(t['state'] == 'done' for t in firmware_manager.flash_state['targets'].values())
+    assert firmware_manager.flash_state['active'] is False
+
+
+def test_flash_fleet_defaults_missing_board_to_plus(fake_toolchain):
+    firmware_manager.flash_fleet(['P1'], 'pw', lambda d: '10.0.0.2')
+    assert fake_toolchain['flashes'] == [('P1', 'plus')]
+
+
+def test_flash_fleet_refuses_unknown_hardware(fake_toolchain):
+    firmware_manager.flash_fleet(
+        ['X1', 'P1'], 'pw', lambda d: '10.0.0.2', boards={'X1': 'cores3'},
+    )
+    x1 = firmware_manager.flash_state['targets']['X1']
+    assert x1['state'] == 'failed'
+    assert 'cores3' in x1['error']
+    assert fake_toolchain['builds'] == ['plus']
+    assert fake_toolchain['flashes'] == [('P1', 'plus')]
+
+
+def test_flash_fleet_build_failure_only_fails_that_board(monkeypatch, fake_toolchain):
+    def build(board='plus'):
+        if board == 's3':
+            raise RuntimeError('board.h: Unsupported board')
+    monkeypatch.setattr(firmware_manager, 'build_bin', build)
+    firmware_manager.flash_fleet(
+        ['P1', 'S1'], 'pw', lambda d: '10.0.0.2', boards={'S1': 's3'},
+    )
+    targets = firmware_manager.flash_state['targets']
+    assert targets['P1']['state'] == 'done'
+    assert targets['S1']['state'] == 'failed'
+    assert targets['S1']['error'].startswith('build:')
+    assert fake_toolchain['flashes'] == [('P1', 'plus')]
+
+
+def test_firmware_bin_paths_per_board():
+    assert firmware_manager.firmware_bin('plus') == firmware_manager.FIRMWARE_BIN
+    assert firmware_manager.firmware_bin('s3') != firmware_manager.FIRMWARE_BIN
+
+
+def test_uploaded_bin_is_never_flashed_when_build_fails(monkeypatch, fake_toolchain):
+    # Known bug: /api/firmware/upload is documented as the fallback for when
+    # the Pi can't build, but flash_fleet always builds first and fails every
+    # target on a build error, so an uploaded .bin is never pushed. (When the
+    # build works, it overwrites the upload instead.) Real fix: let a flash
+    # request skip the build and use the cached image.
+    def build(board='plus'):
+        raise RuntimeError('arduino-cli broken')
+    monkeypatch.setattr(firmware_manager, 'build_bin', build)
+    firmware_manager.flash_fleet(['P1'], 'pw', lambda d: '10.0.0.2')
+    assert firmware_manager.flash_state['targets']['P1']['state'] == 'failed'
+    assert fake_toolchain['flashes'] == []

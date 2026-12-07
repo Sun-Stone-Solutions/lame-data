@@ -43,7 +43,7 @@ Edit `.env` to configure:
 | CLOUD_URL | `` (disabled) | Base URL of the cloud ingest endpoint |
 | CLOUD_API_KEY | `` (disabled) | API key passed on cloud uploads |
 | OTA_PASSWORD | (auto-generated) | Shared secret used by the Pi's `espota.py` calls. Must match each stick's `otaPassword` in `config.h` |
-| FIRMWARE_FQBN | `m5stack:esp32:m5stack_stickc_plus` | arduino-cli board ID. Override only if your M5Stack core uses a different ID — find it with `arduino-cli board listall m5stack:esp32` |
+| FIRMWARE_FQBN | `m5stack:esp32:m5stack_stickc_plus` | arduino-cli board ID for M5StickC Plus sticks (StickS3 builds always use `m5stack:esp32:m5stack_sticks3`). Override only if your M5Stack core uses a different ID — find it with `arduino-cli board listall m5stack:esp32` |
 
 Runtime state lives in two JSON files next to `horse_recorder.py`. **Both are gitignored** — they're per-Pi mutable state, not code:
 
@@ -117,7 +117,7 @@ sudo systemctl start horse-recorder wifi-manager
 ### Firmware / fleet OTA
 | Endpoint | Method | Description |
 |----------|--------|-------------|
-| `/api/firmware` | GET | `{available_version, toolchain_installed, build_bin_exists, ota_enabled}` — drives the update banner and Flash buttons |
+| `/api/firmware` | GET | `{available_version, toolchain_installed, build_bin_exists, builds: {plus, s3}, ota_enabled}` — drives the update banner and Flash buttons; `build_bin_exists` is the Plus build |
 | `/api/firmware/flash` | POST | Body: `{device_ids: [...]}` or `{all_plugged_in: true}`. 409 if recording, already flashing, toolchain missing, no `OTA_PASSWORD`, or no charging target. Otherwise kicks off a background build + espota run |
 | `/api/firmware/flash_status` | GET | Per-device progress the UI polls during an active flash |
 | `/api/firmware/upload` | POST | Multipart `.bin` upload as a fallback for when the Pi can't build (dev-time hotfixes) |

@@ -301,6 +301,9 @@ def handle_packet(decoded, sender_ip):
         # "out-of-date" from "never-reported" and suppress the update
         # banner until at least one stick has reported a real version.
         firmware_version = parts[6].strip() if len(parts) >= 7 else 'unknown'
+        # Field 8 (hardware type) arrived with StickS3 support; every stick
+        # that predates it is a Plus.
+        hardware = parts[7].strip() if len(parts) >= 8 else firmware_manager.DEFAULT_BOARD
         _device_addrs[device_id] = sender_ip
         recording_state['device_status'][device_id] = {
             'voltage': voltage,
@@ -308,6 +311,7 @@ def handle_packet(decoded, sender_ip):
             'fifo_overflows': fifo_overflows,
             'charging': charging,
             'firmware_version': firmware_version,
+            'hardware': hardware,
             'last_seen': datetime.datetime.now().isoformat()
         }
     elif recording_state['is_recording'] and recording_state['recorder']:
@@ -385,7 +389,8 @@ threading.Thread(target=resend_worker, daemon=True).start()
 # migration block in _migrate_* whenever you change the shape of the
 # corresponding JSON file. See CLAUDE.md for the convention.
 PROTOCOLS_SCHEMA_VERSION = 1
-DEVICE_CONFIG_SCHEMA_VERSION = 1
+DEVICE_CONFIG_SCHEMA_VERSION = 2
+CROUP_POSITION = {"id": "croup", "label": "Croup"}
 
 
 def _migrate_device_config(data):
@@ -402,6 +407,13 @@ def _migrate_device_config(data):
     # have a floor to compare against.
     if version < 1:
         version = 1
+
+    # v1 -> v2: croup position for the StickS3 rear-body sensor.
+    if version < 2:
+        positions = data.setdefault('positions', [])
+        if not any(p.get('id') == CROUP_POSITION['id'] for p in positions):
+            positions.append(dict(CROUP_POSITION))
+        version = 2
 
     data['schema_version'] = version
     return data, version != original_version
@@ -429,7 +441,8 @@ def load_device_config():
             {"id": "right_rear", "label": "Right Rear Leg"},
             {"id": "poll", "label": "Poll"},
             {"id": "withers", "label": "Withers"},
-            {"id": "girth", "label": "Girth"}
+            {"id": "girth", "label": "Girth"},
+            dict(CROUP_POSITION),
         ]
     }
 
@@ -1285,6 +1298,8 @@ def firmware_status():
         'available_version': firmware_manager.available_version(),
         'toolchain_installed': firmware_manager.toolchain_installed(),
         'build_bin_exists': firmware_manager.FIRMWARE_BIN.exists(),
+        'builds': {board: firmware_manager.firmware_bin(board).exists()
+                   for board in firmware_manager.BOARDS},
         'ota_enabled': bool(os.getenv('OTA_PASSWORD')),
     })
 
@@ -1380,6 +1395,9 @@ def firmware_flash():
 
     target_ids = [t[0] for t in targets]
     current_versions = {t[0]: t[1] for t in targets}
+    device_status = recording_state.get('device_status', {})
+    boards = {dev_id: device_status.get(dev_id, {}).get('hardware', firmware_manager.DEFAULT_BOARD)
+              for dev_id in target_ids}
 
     def ip_lookup(device_id):
         return _device_addrs.get(device_id)
@@ -1390,6 +1408,7 @@ def firmware_flash():
             password=ota_password,
             device_ip_lookup=ip_lookup,
             current_versions=current_versions,
+            boards=boards,
         )
 
     threading.Thread(target=run, daemon=True).start()

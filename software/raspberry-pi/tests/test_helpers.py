@@ -173,3 +173,56 @@ def test_load_device_config_persists_migration_to_disk(isolated_paths):
     on_disk = json.loads(isolated_paths['device_config_file'].read_text())
     assert on_disk['schema_version'] == horse_recorder.DEVICE_CONFIG_SCHEMA_VERSION
     assert on_disk['devices']['1']['position'] == 'poll'
+
+
+# The barn Pi's device_config.json as of 2026-12-07 (schema v1).
+BARN_PI_DEVICE_CONFIG_V1 = {
+    "devices": {
+        "BB53F0": {"color": "#36A2EB", "position": "left_front"},
+        "BB5EEC": {"color": "#4BC0C0", "position": "right_front"},
+        "BB61C0": {"color": "#FF6384", "position": "right_rear"},
+        "BC11EC": {"color": "#9966FF", "position": "left_rear"},
+        "FA48D4": {"color": "#FFCE56", "position": "poll"},
+    },
+    "positions": [
+        {"id": "left_front", "label": "Left Front Leg"},
+        {"id": "right_front", "label": "Right Front Leg"},
+        {"id": "left_rear", "label": "Left Rear Leg"},
+        {"id": "right_rear", "label": "Right Rear Leg"},
+        {"id": "poll", "label": "Poll"},
+        {"id": "withers", "label": "Withers"},
+        {"id": "girth", "label": "Girth"},
+    ],
+    "schema_version": 1,
+}
+
+
+def test_device_config_v1_to_v2_adds_croup_and_keeps_assignments(isolated_paths):
+    import copy
+    import json
+    isolated_paths['device_config_file'].write_text(json.dumps(BARN_PI_DEVICE_CONFIG_V1))
+
+    horse_recorder.load_device_config()
+
+    on_disk = json.loads(isolated_paths['device_config_file'].read_text())
+    assert on_disk['schema_version'] == 2
+    assert on_disk['positions'][-1] == {"id": "croup", "label": "Croup"}
+    assert on_disk['positions'][:-1] == BARN_PI_DEVICE_CONFIG_V1['positions']
+    assert on_disk['devices'] == copy.deepcopy(BARN_PI_DEVICE_CONFIG_V1['devices'])
+
+
+def test_device_config_v2_migration_does_not_duplicate_croup():
+    import copy
+    data = copy.deepcopy(BARN_PI_DEVICE_CONFIG_V1)
+    data['positions'].append({"id": "croup", "label": "Croup"})
+    result, _ = horse_recorder._migrate_device_config(data)
+    assert [p['id'] for p in result['positions']].count('croup') == 1
+
+    again, changed = horse_recorder._migrate_device_config(result)
+    assert changed is False
+    assert [p['id'] for p in again['positions']].count('croup') == 1
+
+
+def test_default_device_config_includes_croup(isolated_paths):
+    config = horse_recorder.load_device_config()
+    assert {"id": "croup", "label": "Croup"} in config['positions']
