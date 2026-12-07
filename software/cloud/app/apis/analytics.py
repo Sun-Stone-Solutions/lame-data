@@ -4,7 +4,7 @@ from pydantic import BaseModel
 from typing import Optional
 
 from app.ingest.pipelines import sensor_reading_pipeline, session_meta_pipeline
-from app.analysis.gait_segmentation import segment_gait
+from app.analysis.gait_segmentation import segment_gait, estimate_sample_rate
 
 SensorReadingTable = sensor_reading_pipeline.get_table()
 SessionMetaTable = session_meta_pipeline.get_table()
@@ -29,10 +29,11 @@ class GaitAnalysisResponse(BaseModel):
     count: int
     params: str  # JSON object
     debug: str   # JSON object
+    sample_rate: int
 
 def gait_analysis(client: MooseClient, params: GaitAnalysisParams) -> list[GaitAnalysisResponse]:
     query = """
-    SELECT magnitude
+    SELECT millis_time, magnitude
     FROM {table}
     WHERE session_id = {session_id} AND device_id = {device_id}
     ORDER BY millis_time
@@ -42,13 +43,15 @@ def gait_analysis(client: MooseClient, params: GaitAnalysisParams) -> list[GaitA
         "device_id": params.device_id,
     })
 
-    magnitudes = [row[0] for row in rows]
-    if not magnitudes:
+    rows = list(rows)
+    if not rows:
         return []
+    magnitudes = [row[1] for row in rows]
+    sample_rate = estimate_sample_rate([row[0] for row in rows])
 
     result = segment_gait(
         magnitudes,
-        sample_rate=194,
+        sample_rate=sample_rate,
         movement_threshold=params.movement or 0.02,
         variance_threshold=params.variance or 2.0,
         frequency_threshold=params.frequency or 0.3,
@@ -64,6 +67,7 @@ def gait_analysis(client: MooseClient, params: GaitAnalysisParams) -> list[GaitA
         count=result["count"],
         params=json.dumps(result["params"]),
         debug=json.dumps(result["debug"]),
+        sample_rate=sample_rate,
     )]
 
 gait_analysis_api = Api[GaitAnalysisParams, GaitAnalysisResponse](

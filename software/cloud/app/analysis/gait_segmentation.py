@@ -10,6 +10,26 @@ import numpy as np
 from typing import List, Dict
 
 
+DEFAULT_SAMPLE_RATE = 250
+RATE_WINDOW_SAMPLES = 50
+
+
+def estimate_sample_rate(millis: List[int]) -> int:
+    """Samples per second for one device, from its millis_time values.
+
+    Kept in step with estimate_sample_rate in the Pi's horse_recorder.py.
+    Spans RATE_WINDOW_SAMPLES rows because timestamps are whole milliseconds:
+    at 400 Hz single deltas are 2 or 3 ms, never 2.5."""
+    if len(millis) < 2:
+        return DEFAULT_SAMPLE_RATE
+    k = min(RATE_WINDOW_SAMPLES, len(millis) - 1)
+    spans = sorted(millis[i + k] - millis[i] for i in range(len(millis) - k))
+    median = spans[len(spans) // 2]
+    if median <= 0:
+        return DEFAULT_SAMPLE_RATE
+    return round(1000 * k / median)
+
+
 def segment_gait(magnitude: List[float],
                  sample_rate: int = 194,
                  movement_threshold: float = 0.02,
