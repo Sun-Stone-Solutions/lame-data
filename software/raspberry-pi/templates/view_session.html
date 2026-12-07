@@ -232,6 +232,8 @@
                     <small>Minimum duration (sec)</small>
                 </div>
             </div>
+            <label for="segmentDevice">Sensor</label>
+            <select id="segmentDevice"></select>
             <button onclick="analyzeGait()" id="analyzeBtn">Analyze Gait</button>
             <div id="segmentResults"></div>
 
@@ -312,10 +314,9 @@
 
                 // Skip first boundary (always 0)
                 for (let i = 1; i < currentSegments.boundaries.length; i++) {
-                    const sampleIdx = currentSegments.boundaries[i];
                     const segType = currentSegments.types[i];
                     const prevType = currentSegments.types[i - 1];
-                    const x = xScale.getPixelForValue(sampleIdx);
+                    const x = xScale.getPixelForValue(currentSegments.times[i]);
 
                     // Choose color based on segment type transition
                     let lineColor, bgColor, labelText;
@@ -395,6 +396,10 @@
                 });
         }
 
+        function points(device, values) {
+            return values.map((y, i) => ({ x: device.time_s[i], y }));
+        }
+
         function renderMultiDeviceCharts(data) {
             const deviceIds = Object.keys(data.devices);
             const deviceCount = deviceIds.length;
@@ -411,7 +416,7 @@
 
                 return {
                     label: position,
-                    data: device.magnitude,
+                    data: points(device, device.magnitude),
                     borderColor: color,
                     backgroundColor: color + '20',
                     borderWidth: 2,
@@ -420,9 +425,20 @@
                 };
             });
 
-            // Use first device's length for labels
-            const firstDevice = data.devices[deviceIds[0]];
-            const labels = firstDevice.magnitude.map((_, i) => i);
+            const maxTime = Math.max(...deviceIds.map(id => {
+                const t = data.devices[id].time_s;
+                return t.length ? t[t.length - 1] : 0;
+            }));
+
+            const picker = document.getElementById('segmentDevice');
+            picker.innerHTML = '';
+            deviceIds.forEach(id => {
+                const device = data.devices[id];
+                const opt = document.createElement('option');
+                opt.value = id;
+                opt.textContent = `${(device.config || {}).position || `Device ${id}`} (${device.sample_rate} Hz)`;
+                picker.appendChild(opt);
+            });
 
             const zoomOptions = {
                 zoom: {
@@ -440,7 +456,7 @@
                     mode: 'x'
                 },
                 limits: {
-                    x: {min: 0, max: labels.length - 1}
+                    x: {min: 0, max: maxTime}
                 }
             };
 
@@ -464,8 +480,11 @@
                 },
                 scales: {
                     x: {
+                        type: 'linear',
                         display: true,
-                        title: { display: true, text: 'Sample Number' }
+                        min: 0,
+                        max: maxTime,
+                        title: { display: true, text: 'Time (s)' }
                     },
                     y: {
                         title: { display: true, text: 'Acceleration (g)' }
@@ -476,10 +495,7 @@
             // Magnitude chart with all devices overlaid
             chartMag = new Chart(document.getElementById('chartMag'), {
                 type: 'line',
-                data: {
-                    labels: labels,
-                    datasets: datasets
-                },
+                data: { datasets: datasets },
                 options: commonOptions,
                 plugins: [segmentLinesPlugin]
             });
@@ -489,7 +505,7 @@
             const smallOptions = {
                 ...commonOptions,
                 scales: {
-                    x: { display: false },
+                    x: { type: 'linear', display: false, min: 0, max: maxTime },
                     y: { display: true }
                 },
                 plugins: { legend: { display: false }, zoom: zoomOptions }
@@ -498,10 +514,9 @@
             chartX = new Chart(document.getElementById('chartX'), {
                 type: 'line',
                 data: {
-                    labels: labels,
                     datasets: [{
                         label: 'X',
-                        data: firstDeviceData.accel_x,
+                        data: points(firstDeviceData, firstDeviceData.accel_x),
                         borderColor: C.red,
                         borderWidth: 1,
                         pointRadius: 0
@@ -513,10 +528,9 @@
             chartY = new Chart(document.getElementById('chartY'), {
                 type: 'line',
                 data: {
-                    labels: labels,
                     datasets: [{
                         label: 'Y',
-                        data: firstDeviceData.accel_y,
+                        data: points(firstDeviceData, firstDeviceData.accel_y),
                         borderColor: C.blue,
                         borderWidth: 1,
                         pointRadius: 0
@@ -528,10 +542,9 @@
             chartZ = new Chart(document.getElementById('chartZ'), {
                 type: 'line',
                 data: {
-                    labels: labels,
                     datasets: [{
                         label: 'Z',
-                        data: firstDeviceData.accel_z,
+                        data: points(firstDeviceData, firstDeviceData.accel_z),
                         borderColor: C.teal,
                         borderWidth: 1,
                         pointRadius: 0
@@ -547,7 +560,7 @@
                 const gyroOptions = {
                     ...commonOptions,
                     scales: {
-                        x: { display: false },
+                        x: { type: 'linear', display: false, min: 0, max: maxTime },
                         y: { display: true, title: { display: true, text: 'deg/s' } }
                     },
                     plugins: { legend: { display: false }, zoom: zoomOptions }
@@ -555,17 +568,17 @@
 
                 chartGyroX = new Chart(document.getElementById('chartGyroX'), {
                     type: 'line',
-                    data: { labels, datasets: [{ label: 'Gyro X', data: gyroDevice.gyro_x, borderColor: C.peach, borderWidth: 1, pointRadius: 0 }] },
+                    data: { datasets: [{ label: 'Gyro X', data: points(gyroDevice, gyroDevice.gyro_x), borderColor: C.peach, borderWidth: 1, pointRadius: 0 }] },
                     options: gyroOptions
                 });
                 chartGyroY = new Chart(document.getElementById('chartGyroY'), {
                     type: 'line',
-                    data: { labels, datasets: [{ label: 'Gyro Y', data: gyroDevice.gyro_y, borderColor: C.lavender, borderWidth: 1, pointRadius: 0 }] },
+                    data: { datasets: [{ label: 'Gyro Y', data: points(gyroDevice, gyroDevice.gyro_y), borderColor: C.lavender, borderWidth: 1, pointRadius: 0 }] },
                     options: gyroOptions
                 });
                 chartGyroZ = new Chart(document.getElementById('chartGyroZ'), {
                     type: 'line',
-                    data: { labels, datasets: [{ label: 'Gyro Z', data: gyroDevice.gyro_z, borderColor: C.yellow, borderWidth: 1, pointRadius: 0 }] },
+                    data: { datasets: [{ label: 'Gyro Z', data: points(gyroDevice, gyroDevice.gyro_z), borderColor: C.yellow, borderWidth: 1, pointRadius: 0 }] },
                     options: gyroOptions
                 });
             }
@@ -717,7 +730,8 @@
                 movement: document.getElementById('movementThreshold').value,
                 variance: document.getElementById('varianceThreshold').value,
                 frequency: document.getElementById('frequencyThreshold').value,
-                min_segment: document.getElementById('minSegment').value
+                min_segment: document.getElementById('minSegment').value,
+                device: document.getElementById('segmentDevice').value
             });
 
             fetch(`/api/segment/${filename}?${params}`)
@@ -733,7 +747,7 @@
                         const type = segments.types[0];
                         resultsDiv.innerHTML = `<strong>Single ${type} segment.</strong> Try adjusting thresholds.`;
                     } else {
-                        let html = `<strong>Found ${segments.count} segments:</strong><br><br>`;
+                        let html = `<strong>Found ${segments.count} segments</strong> (${segments.sample_rate} Hz):<br><br>`;
                         html += '<table style="width:100%; font-size:0.9rem;"><thead><tr>';
                         html += '<th>#</th><th>Type</th><th>Start</th><th>Duration</th>';
                         html += '</tr></thead><tbody>';

@@ -892,6 +892,26 @@ def recent_horses():
                 break
     return jsonify({'horses': seen})
 
+DEFAULT_SAMPLE_RATE = 250
+RATE_WINDOW_SAMPLES = 50
+
+
+def estimate_sample_rate(millis):
+    """Samples per second for one device, from its millis_time column.
+
+    Spans across RATE_WINDOW_SAMPLES rows instead of single deltas because
+    timestamps are whole milliseconds: at 400 Hz single deltas are 2 or 3 ms,
+    never 2.5. The median ignores windows that straddle a lost-packet gap."""
+    if len(millis) < 2:
+        return DEFAULT_SAMPLE_RATE
+    k = min(RATE_WINDOW_SAMPLES, len(millis) - 1)
+    spans = sorted(millis[i + k] - millis[i] for i in range(len(millis) - k))
+    median = spans[len(spans) // 2]
+    if median <= 0:
+        return DEFAULT_SAMPLE_RATE
+    return round(1000 * k / median)
+
+
 @app.route('/api/session_data/<filename>')
 def get_session_data(filename):
     """Get accelerometer data for plotting (multi-device support)"""
@@ -943,6 +963,7 @@ def get_session_data(filename):
             try:
                 timestamp = parts[0]
                 device_id = parts[1]
+                millis = int(parts[2])
                 x = float(parts[3])
                 y = float(parts[4])
                 z = float(parts[5])
@@ -951,6 +972,7 @@ def get_session_data(filename):
                 if device_id not in devices:
                     devices[device_id] = {
                         'timestamps': [],
+                        'millis': [],
                         'accel_x': [],
                         'accel_y': [],
                         'accel_z': [],
@@ -962,6 +984,7 @@ def get_session_data(filename):
                     }
 
                 devices[device_id]['timestamps'].append(timestamp)
+                devices[device_id]['millis'].append(millis)
                 devices[device_id]['accel_x'].append(x)
                 devices[device_id]['accel_y'].append(y)
                 devices[device_id]['accel_z'].append(z)
@@ -979,6 +1002,11 @@ def get_session_data(filename):
                 continue
 
     print(f"Loaded {sample_count} samples from {filename} across {len(devices)} devices")
+
+    for device in devices.values():
+        millis = device.pop('millis')
+        device['sample_rate'] = estimate_sample_rate(millis)
+        device['time_s'] = [(m - millis[0]) / 1000 for m in millis]
 
     return jsonify({
         'devices': devices,
@@ -1031,43 +1059,40 @@ def segment_session(filename):
     frequency_threshold = float(request.args.get('frequency', 0.3))
     min_segment = float(request.args.get('min_segment', 2.0))
 
-    # Load magnitude data
-    magnitude = []
-
+    devices = {}
     with open(filepath, 'r') as f:
-        lines = f.readlines()
-
-    # Find where data starts
-    data_start_idx = 0
-    for i, line in enumerate(lines):
-        if not line.startswith('#'):
-            data_start_idx = i + 1
-            break
-
-    # Parse and calculate magnitude
-    for line in lines[data_start_idx:]:
-        line = line.strip()
-        if not line:
-            continue
-        parts = line.split(',')
-        if len(parts) >= 6:
-            try:
-                x = float(parts[3])
-                y = float(parts[4])
-                z = float(parts[5])
-                magnitude.append(math.sqrt(x*x + y*y + z*z))
-            except (ValueError, IndexError):
+        for line in f:
+            if line.startswith('#') or line.startswith('timestamp,'):
                 continue
+            parts = line.strip().split(',')
+            if len(parts) >= 6:
+                try:
+                    millis = int(parts[2])
+                    x = float(parts[3])
+                    y = float(parts[4])
+                    z = float(parts[5])
+                except ValueError:
+                    continue
+                d = devices.setdefault(parts[1], {'millis': [], 'magnitude': []})
+                d['millis'].append(millis)
+                d['magnitude'].append(math.sqrt(x*x + y*y + z*z))
 
-    # Run segmentation
+    device_id = request.args.get('device') or next(iter(devices), None)
+    if device_id is not None and device_id not in devices:
+        return jsonify({'error': f'Device {device_id} not in session'}), 404
+    samples = devices.get(device_id, {'millis': [], 'magnitude': []})
+    sample_rate = estimate_sample_rate(samples['millis'])
+
     segments = segment_gait(
-        magnitude,
-        sample_rate=194,
+        samples['magnitude'],
+        sample_rate=sample_rate,
         movement_threshold=movement_threshold,
         variance_threshold=variance_threshold,
         frequency_threshold=frequency_threshold,
         min_segment_seconds=min_segment
     )
+    segments['device_id'] = device_id
+    segments['sample_rate'] = sample_rate
 
     return jsonify(segments)
 

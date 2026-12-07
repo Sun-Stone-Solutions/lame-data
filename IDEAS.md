@@ -139,9 +139,9 @@ Parking lot for features and refactors that aren't ready to implement yet. Move 
 
 **Build order:**
 1. ~~Refactor Plus code behind `board.h`, no behavior change~~ (done, `55380fe`). Trial: web upgrade, plug in ONE Plus, flash, check `v1.1.1` on screen, record side by side with an old stick, check battery/bolt/screen timeout.
-2. Pi rate-awareness for a mixed-rate fleet: fix the `/api/segment` 194 Hz bug (entry below) by deriving the rate **per device** from its `millis` deltas, and audit anything else that assumes a fixed rate. Cross-device comparisons resample to a common rate.
+2. ~~Pi rate-awareness for a mixed-rate fleet~~ (Pi done; cloud `analytics.py` still hardcodes 194). `/api/segment` takes `?device=` and estimates each stick's rate from `millis_time`; the session chart plots seconds, not sample index. Still open: the chart's 10k-row cap is across all devices (pinned in `tests/test_segment_api.py`), and devices are aligned by their first sample, not by `# Sync Offsets`.
 3. Pi: BAT field 8 = hardware type (`plus`/`s3`, default `plus` when missing). `firmware_manager`: FQBN map `{plus: m5stack:esp32:m5stack_stickc_plus (FIRMWARE_FQBN override), s3: m5stack:esp32:m5stack_sticks3}`, one build dir + `.bin` per board, `flash_fleet` picks the bin by type and refuses unknown types (today it would push the Plus bin to an S3). Butt position migration. Toolchain prep (M5Unified/M5GFX libs, core new enough for `m5stack_sticks3` — 3.3.10 works) runs in the background after service restart, NOT inside `/api/upgrade` (its prebuild step has a 300 s timeout that would block the restart).
-4. `board_s3.cpp`: M5Unified (`M5.Power`, `M5.Display`), BMI270 FIFO at 400 Hz, ±16g. Raw FIFO bypasses M5Unified's axis remap (StickS3: X=+Y, Y=-X) — rotate to match the Plus frame and verify side by side. Partitions: `default_8MB` (3 MB app slots with OTA; Plus stays `min_spiffs`). Turn off speaker/mic.
+4. `board_s3.cpp`: M5Unified (`M5.Power`, `M5.Display`), BMI270 FIFO at 400 Hz, ±16g. Raw FIFO bypasses M5Unified's axis remap (StickS3: X=+Y, Y=-X) — rotate to match the Plus frame and verify side by side. Fix the FIFO back-dating in `horse_sensor.ino` (`now - n * (SAMPLE_INTERVAL_US / 1000)`): integer ms division makes 400 Hz samples 2 ms apart instead of 2.5, so back-date in µs. Partitions: `default_8MB` (3 MB app slots with OTA; Plus stays `min_spiffs`). Turn off speaker/mic.
 5. USB setup flow: S3 enumerates as `/dev/ttyACM*` (native USB Serial/JTAG, not `ttyUSB*` like the Plus). Identify new vs known by USB serial (expected to be the MAC → device ID = last 3 bytes) without opening the port. Full-image flash with the Pi's `config.h`; `--after watchdog-reset` (Zephyr notes it won't boot the new image without a power cycle). If auto-download fails, UI says: hold the side button ~2 s until the green LED blinks. Update `flash-stick.sh` for `ttyACM` too.
 
 **Check on the real S3 first (Linux laptop):**
@@ -154,17 +154,3 @@ Parking lot for features and refactors that aren't ready to implement yet. Move 
 **Tests / Verification:** BAT parser: 7-field BAT → `plus`, 8-field → `s3`. `firmware_manager`: mixed targets → one build per board type; unknown type refused. Device-config migration test adds the butt position. On hardware: record 5 Plus + 1 S3 and check sample spacing per board (4 ms Plus, 2.5 ms S3) and a side-by-side strap test; OTA each board type once.
 
 **Tradeoff:** two board files to maintain until the Plus sticks retire. The BMI270 port is the real risk: different noise and filtering, so S3 data may not compare exactly with Plus data until checked side by side. Mixed rates mean every session holds 250 Hz and 400 Hz devices side by side, so anything comparing sticks has to resample first; 400 Hz also means 60% more rows and UDP packets per S3 than a Plus.
-
----
-
-## `/api/segment` hardcodes `sample_rate=194`
-
-**Status:** not started
-
-**Motivation:** `horse_recorder.py` calls `segment_gait(..., sample_rate=194)`, a leftover from the pre-FIFO polling firmware. Since `e4da3e3` the sticks sample at 250 Hz, so segment times and durations come out ~29% long and frequencies ~22% low. With S3s at 400 Hz in the same session, one per-session rate can't be right either.
-
-**Sketch:** derive the rate per device from the median `millis` delta of that device's rows; fall back to 250. Pin current behavior in a test first, per CLAUDE.md.
-
-**Tests / Verification:** synthetic CSV mixing a 250 Hz and a 400 Hz device with a known gait change; boundaries land at the right seconds for both.
-
-**Tradeoff:** small; now step 2 of the StickS3 work, since mixed rates make it a prerequisite.
